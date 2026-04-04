@@ -80,6 +80,7 @@ dependencies = [
     "jinja2>=3.1.0",
     "pydantic>=2.0.0",
     "tomli-w>=1.0.0",
+    "python-multipart>=0.0.7",
 ]
 
 [project.optional-dependencies]
@@ -164,7 +165,7 @@ NUNTIUS_MODE=mcp
 
 ```bash
 touch src/__init__.py logs/.gitkeep
-mkdir -p tests/tools src/ui/templates src/ui/static
+mkdir -p src/tools tests/tools src/ui/templates src/ui/static
 touch tests/__init__.py tests/tools/__init__.py src/ui/__init__.py
 ```
 
