@@ -6,7 +6,7 @@
 
 **Architecture:** Dual-mode Python package — `NUNTIUS_MODE=mcp` runs a FastMCP stdio server exposing one `run_agent` tool; `NUNTIUS_MODE=ui` runs a FastAPI web UI for configuration. Both modes share config loading and tool implementations. The Ollama agentic loop calls tools, feeds results back, and returns the final answer to Claude.
 
-**Tech Stack:** Python 3.11+, FastMCP (mcp[cli]), ollama, qdrant-client, httpx, FastAPI, uvicorn, Jinja2, pytest, respx
+**Tech Stack:** Python 3.11+, FastMCP (mcp[cli]), ollama, httpx, FastAPI, uvicorn, Jinja2, pytest
 
 > **Reference:** For Python code examples and patterns during implementation, query the `python_kb` Qdrant collection via `qdrant_search(query, collection="python_kb")`.
 
@@ -24,12 +24,11 @@
 | `src/config.py` | Pydantic config models, TOML loading, model alias resolution |
 | `src/server.py` | FastMCP stdio server, `run_agent` MCP tool definition |
 | `src/agent.py` | Ollama agentic loop, run logging to `logs/runs.jsonl` |
-| `src/tools/__init__.py` | Re-exports `REGISTRY` |
+| `src/tools/__init__.py` | Re-exports `REGISTRY`, imports built-in tool modules |
 | `src/tools/registry.py` | `ToolDef` dataclass, `REGISTRY` dict, `get_enabled_tools()` |
+| `src/tools/mcp_proxy.py` | Discovers + proxies all Claude Code MCP servers as `server__tool` tools |
 | `src/tools/file_ops.py` | `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_content` |
 | `src/tools/bash.py` | `bash` — subprocess with timeout |
-| `src/tools/web.py` | `web_fetch`, `web_search` (SearXNG via httpx) |
-| `src/tools/memory.py` | `qdrant_search`, `qdrant_store` (embedding via Ollama) |
 | `src/ui/__init__.py` | Empty package marker |
 | `src/ui/server.py` | FastAPI app factory, static + template mount |
 | `src/ui/routes.py` | API routes: dashboard, models CRUD, tools toggle, settings save |
@@ -44,9 +43,9 @@
 | `tests/test_config.py` | Config loading and model resolution |
 | `tests/tools/test_file_ops.py` | File tool unit tests (tmp_path) |
 | `tests/tools/test_bash.py` | Bash tool tests (echo, timeout) |
-| `tests/tools/test_web.py` | Web tool tests (respx mocks) |
-| `tests/tools/test_memory.py` | Memory tool tests (mocked qdrant + httpx) |
+| `tests/tools/test_mcp_proxy.py` | MCP proxy tests (mocked ClientSession + stdio_client) |
 | `tests/test_agent.py` | Agent loop unit tests (mocked ollama) |
+| `tests/test_server.py` | MCP server unit tests (mocked run_agent_loop) |
 | `tests/test_registry.py` | Tool registry enable/disable logic |
 
 ---
@@ -75,7 +74,6 @@ requires-python = ">=3.11"
 dependencies = [
     "mcp[cli]>=1.2.0",
     "ollama>=0.4.0",
-    "qdrant-client>=2.0.0",
     "httpx>=0.27.0",
     "fastapi>=0.111.0",
     "uvicorn>=0.30.0",
@@ -88,11 +86,13 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
-    "respx>=0.21.0",
 ]
 
 [project.scripts]
 nuntius = "src.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -109,11 +109,6 @@ max_iterations = 20
 [ollama]
 base_url = "http://10.0.0.10:11434"
 
-[qdrant]
-base_url = "http://10.0.0.22:6333"
-embed_model = "nomic-embed-text"
-default_collection = "nuntius"
-
 [searxng]
 base_url = "http://10.0.0.8:8888"
 
@@ -129,10 +124,15 @@ gpt  = "gpt-oss:120b"
 glm  = "glm-5:cloud"
 kimi = "kimi-k2.5:cloud"
 max  = "minimax-m2.7:cloud"
+qwen = "qwen3-coder:480b-cloud"
 
 [tools]
 enable_all = false
 allowed = []
+
+[mcp]
+# exclude = ["some-server"]  # opt-out specific MCP servers from being proxied
+# include = []               # uncomment and populate to switch to opt-in mode
 ```
 
 - [ ] **Step 3: Create .gitignore**
@@ -251,13 +251,12 @@ Expected: `ModuleNotFoundError: No module named 'src.config'`
 
 ```python
 from __future__ import annotations
-import time
 import tomllib
 from pathlib import Path
 from pydantic import BaseModel
 
-_cache: tuple[float, "Config"] | None = None  # (mtime, config)
-_CACHE_TTL = 5.0  # seconds — re-read config if file changed
+# Cache keyed by resolved path so multiple callers with different paths don't collide
+_cache: dict[Path, tuple[float, "Config"]] = {}  # path -> (mtime, config)
 
 
 class ServerConfig(BaseModel):
@@ -267,12 +266,6 @@ class ServerConfig(BaseModel):
 
 class OllamaConfig(BaseModel):
     base_url: str = "http://10.0.0.10:11434"
-
-
-class QdrantConfig(BaseModel):
-    base_url: str = "http://10.0.0.22:6333"
-    embed_model: str = "nomic-embed-text"
-    default_collection: str = "nuntius"
 
 
 class SearXNGConfig(BaseModel):
@@ -294,32 +287,38 @@ class ToolsConfig(BaseModel):
     allowed: list[str] = []
 
 
+class MCPConfig(BaseModel):
+    exclude: list[str] = []   # opt-out: MCP server names to never proxy
+    include: list[str] = []   # opt-in: if non-empty, only these servers are proxied
+
+
 class Config(BaseModel):
     server: ServerConfig = ServerConfig()
     ollama: OllamaConfig = OllamaConfig()
-    qdrant: QdrantConfig = QdrantConfig()
     searxng: SearXNGConfig = SearXNGConfig()
     ui: UIConfig = UIConfig()
     models: ModelsConfig = ModelsConfig()
     tools: ToolsConfig = ToolsConfig()
+    mcp: MCPConfig = MCPConfig()
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
-        global _cache
         if path is None:
             path = Path(__file__).parent.parent / "config" / "config.toml"
+        path = path.resolve()  # normalise so /foo/../config and /config hash the same
         if not path.exists():
             return cls()
         try:
             mtime = path.stat().st_mtime
         except OSError:
             return cls()
-        if _cache is not None and _cache[0] == mtime:
-            return _cache[1]
+        cached = _cache.get(path)
+        if cached is not None and cached[0] == mtime:
+            return cached[1]
         with open(path, "rb") as f:
             data = tomllib.load(f)
         cfg = cls.model_validate(data)
-        _cache = (mtime, cfg)
+        _cache[path] = (mtime, cfg)
         return cfg
 
     def resolve_model(self, model: str) -> str:
@@ -357,6 +356,7 @@ git commit -m "feat: config loading with Pydantic and model alias resolution"
 ```python
 # tests/test_registry.py
 import pytest
+import src.tools  # noqa: F401 — triggers __init__.py which imports file_ops + bash
 from src.tools.registry import ToolDef, REGISTRY, get_enabled_tools
 
 
@@ -365,9 +365,10 @@ def test_registry_is_dict():
 
 
 def test_all_tool_names_present():
+    # Only built-in tools registered at import time — MCP proxy tools are merged in at agent startup
     expected = {
         "read_file", "write_file", "edit_file", "glob_files", "grep_content",
-        "bash", "web_fetch", "web_search", "qdrant_search", "qdrant_store",
+        "bash",
     }
     assert expected == set(REGISTRY.keys())
 
@@ -387,26 +388,37 @@ def test_get_enabled_tools_all_off_by_default():
 
 def test_get_enabled_tools_enable_all():
     tools = get_enabled_tools(enable_all=True, tools_list=[], config_allowed=[])
-    assert len(tools) == 10
+    assert len(tools) == 6  # 5 file_ops + bash
 
 
 def test_get_enabled_tools_granular():
-    tools = get_enabled_tools(enable_all=False, tools_list=["web_search", "read_file"], config_allowed=[])
+    tools = get_enabled_tools(enable_all=False, tools_list=["glob_files", "read_file"], config_allowed=[])
     names = [t.name for t in tools]
-    assert "web_search" in names
+    assert "glob_files" in names
     assert "read_file" in names
     assert "bash" not in names
 
 
 def test_get_enabled_tools_config_defaults():
-    tools = get_enabled_tools(enable_all=False, tools_list=[], config_allowed=["web_search"])
+    tools = get_enabled_tools(enable_all=False, tools_list=[], config_allowed=["read_file"])
     names = [t.name for t in tools]
-    assert names == ["web_search"]
+    assert names == ["read_file"]
 
 
 def test_get_enabled_tools_unknown_name_skipped():
     tools = get_enabled_tools(enable_all=False, tools_list=["nonexistent"], config_allowed=[])
     assert tools == []
+
+
+def test_get_enabled_tools_server_prefix():
+    """tools_list accepts MCP server name prefixes — enables all tools from that server."""
+    from src.tools.registry import ToolDef
+    REGISTRY["myserver__my_tool"] = ToolDef(name="myserver__my_tool", fn=lambda: None, schema={})
+    try:
+        tools = get_enabled_tools(enable_all=False, tools_list=["myserver"], config_allowed=[])
+        assert "myserver__my_tool" in [t.name for t in tools]
+    finally:
+        REGISTRY.pop("myserver__my_tool", None)
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -461,11 +473,17 @@ def get_enabled_tools(
         if name in REGISTRY:
             result.append(REGISTRY[name])
         else:
-            logger.warning("Unknown tool name %r — skipping", name)
+            # Try as a server-name prefix: enable all tools from "server" → "server__*"
+            prefix = name + "__"
+            matched = [t for k, t in REGISTRY.items() if k.startswith(prefix)]
+            if matched:
+                result.extend(matched)
+            else:
+                logger.warning("Unknown tool name or server prefix %r — skipping", name)
     return result
 ```
 
-- [ ] **Step 4: Create src/tools/__init__.py with temporary guard**
+- [ ] **Step 4: Create src/tools/__init__.py**
 
 ```python
 # src/tools/__init__.py
@@ -474,7 +492,8 @@ from src.tools.registry import REGISTRY, get_enabled_tools
 
 logger = logging.getLogger(__name__)
 
-for _mod in ["file_ops", "bash", "web", "memory"]:
+# Guard keeps the package importable even if an optional dependency is missing
+for _mod in ["file_ops", "bash"]:
     try:
         __import__(f"src.tools.{_mod}")
     except ImportError as e:
@@ -489,7 +508,7 @@ __all__ = ["REGISTRY", "get_enabled_tools"]
 pytest tests/test_registry.py::test_registry_is_dict tests/test_registry.py::test_get_enabled_tools_all_off_by_default -v
 ```
 
-Expected: 2 passed (remaining tests need tool modules — complete in Tasks 4-7)
+Expected: 2 passed (remaining tests need tool modules — complete in Tasks 4-6)
 
 - [ ] **Step 6: Commit**
 
@@ -859,406 +878,364 @@ git commit -m "feat: bash tool with timeout"
 
 ---
 
-## Task 6: Web Tools
+## Task 6: MCP Proxy Tool Discovery
+
+> **Architecture note:** Web search and memory are provided by the `searxng` and `qdrant` MCP servers
+> configured in Claude Code — not duplicated as built-in tools. This task implements the proxy that
+> discovers and forwards tool calls to all configured MCP servers.
 
 **Files:**
-- Create: `src/tools/web.py`
-- Create: `tests/tools/test_web.py`
+- Create: `src/tools/mcp_proxy.py`
+- Create: `tests/tools/test_mcp_proxy.py`
 
-- [ ] **Step 1: Write failing tests**
+- [ ] **Step 1: Add `is_async` field to ToolDef in `src/tools/registry.py`**
+
+MCP proxy tools are async callables. The agent loop needs to know whether to `await` them directly
+or run them in a thread. Add the field **before** implementing `mcp_proxy.py` (which uses it):
 
 ```python
-# tests/tools/test_web.py
+@dataclass
+class ToolDef:
+    name: str
+    fn: Callable
+    schema: dict[str, Any]
+    is_async: bool = False  # True for async fn (e.g. MCP proxy tools)
+```
+
+Run existing registry tests to confirm no regressions:
+
+```bash
+pytest tests/test_registry.py -v
+```
+
+Expected: existing tests still pass (default `is_async=False` is backward-compatible).
+
+- [ ] **Step 2: Write failing tests**
+
+```python
+# tests/tools/test_mcp_proxy.py
+import json
 import pytest
-import respx
-import httpx
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
-@pytest.fixture(autouse=True)
-def _import_tools():
-    import src.tools.web  # noqa
+def _make_session_ctx(mock_session: AsyncMock) -> AsyncMock:
+    """Wrap a mock session as an async context manager (mirrors ClientSession as 'async with')."""
+    ctx = AsyncMock()
+    ctx.__aenter__ = AsyncMock(return_value=mock_session)
+    ctx.__aexit__ = AsyncMock(return_value=False)
+    return ctx
 
 
-@respx.mock
-def test_web_fetch():
-    from src.tools.registry import REGISTRY
-    respx.get("https://example.com").mock(return_value=httpx.Response(200, text="<h1>Hello</h1>"))
-    result = REGISTRY["web_fetch"].fn("https://example.com")
-    assert "Hello" in result
+def _make_stdio_ctx(read=None, write=None) -> AsyncMock:
+    """Return a mock async context manager for stdio_client yielding (read, write)."""
+    cm = AsyncMock()
+    cm.__aenter__ = AsyncMock(return_value=(read or AsyncMock(), write or AsyncMock()))
+    cm.__aexit__ = AsyncMock(return_value=False)
+    return cm
 
 
-@respx.mock
-def test_web_fetch_error():
-    from src.tools.registry import REGISTRY
-    respx.get("https://bad.example").mock(return_value=httpx.Response(404, text="not found"))
-    result = REGISTRY["web_fetch"].fn("https://bad.example")
-    assert "404" in result or "Error" in result
+@pytest.mark.asyncio
+async def test_discover_tools_returns_tool_defs():
+    """discover_tools returns ToolDefs with server__tool naming."""
+    from src.tools.mcp_proxy import discover_tools
+
+    mock_tool = MagicMock()
+    mock_tool.name = "browser_screenshot"
+    mock_tool.description = "Take a screenshot"
+    mock_tool.inputSchema = {"type": "object", "properties": {}}
+
+    mock_session = AsyncMock()
+    mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[mock_tool]))
+    mock_session.initialize = AsyncMock()
+
+    with patch("src.tools.mcp_proxy._read_mcp_configs", return_value={"playwright": {"command": "npx", "args": ["playwright-mcp"]}}), \
+         patch("src.tools.mcp_proxy.ClientSession", return_value=_make_session_ctx(mock_session)), \
+         patch("src.tools.mcp_proxy.stdio_client", return_value=_make_stdio_ctx()):
+
+        tools = await discover_tools()
+
+    names = [t.name for t in tools]
+    assert "playwright__browser_screenshot" in names
 
 
-@respx.mock
-def test_web_search(monkeypatch):
-    from src.tools.registry import REGISTRY
-    from src.config import Config
-    cfg = Config()
-    # Patch Config.load() since web_search calls it directly each invocation
-    monkeypatch.setattr("src.tools.web.Config", lambda: cfg)
+@pytest.mark.asyncio
+async def test_discover_tools_excludes_ollama_mcp():
+    """ollama-mcp is always excluded to prevent recursion."""
+    from src.tools.mcp_proxy import discover_tools
 
-    mock_response = {
-        "results": [
-            {"title": "Python Docs", "url": "https://docs.python.org", "content": "Official docs"},
-        ]
-    }
-    respx.get(f"{cfg.searxng.base_url}/search").mock(
-        return_value=httpx.Response(200, json=mock_response)
-    )
-    result = REGISTRY["web_search"].fn("python", 3)
-    assert "Python Docs" in result
-    assert "https://docs.python.org" in result
+    mock_session = AsyncMock()
+    mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
+    mock_session.initialize = AsyncMock()
+
+    call_count = 0
+
+    def counting_client_session(*args):
+        nonlocal call_count
+        call_count += 1
+        return _make_session_ctx(mock_session)
+
+    with patch("src.tools.mcp_proxy._read_mcp_configs", return_value={
+        "ollama-mcp": {"command": "python", "args": ["-m", "src"]},
+        "searxng": {"command": "npx", "args": ["searxng-mcp"]},
+    }), patch("src.tools.mcp_proxy.ClientSession", side_effect=counting_client_session), \
+       patch("src.tools.mcp_proxy.stdio_client", return_value=_make_stdio_ctx()):
+        await discover_tools()
+
+    # Only searxng should have opened a session — ollama-mcp skipped before session creation
+    assert call_count == 1
 
 
-@respx.mock
-def test_web_search_no_results(monkeypatch):
-    from src.tools.registry import REGISTRY
-    from src.config import Config
-    cfg = Config()
-    monkeypatch.setattr("src.tools.web.Config", lambda: cfg)
+@pytest.mark.asyncio
+async def test_call_mcp_tool_returns_text():
+    """Tool callables forward to MCP server and return text content."""
+    from src.tools.mcp_proxy import discover_tools
 
-    respx.get(f"{cfg.searxng.base_url}/search").mock(
-        return_value=httpx.Response(200, json={"results": []})
-    )
-    result = REGISTRY["web_search"].fn("zzzzzznothing", 3)
-    assert "no results" in result.lower()
+    mock_tool = MagicMock()
+    mock_tool.name = "search"
+    mock_tool.description = "Search"
+    mock_tool.inputSchema = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+
+    content_item = MagicMock()
+    content_item.text = "result text"
+    mock_call_result = MagicMock()
+    mock_call_result.content = [content_item]
+
+    mock_session = AsyncMock()
+    mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[mock_tool]))
+    mock_session.call_tool = AsyncMock(return_value=mock_call_result)
+    mock_session.initialize = AsyncMock()
+
+    with patch("src.tools.mcp_proxy._read_mcp_configs", return_value={"searxng": {"command": "npx", "args": []}}), \
+         patch("src.tools.mcp_proxy.ClientSession", return_value=_make_session_ctx(mock_session)), \
+         patch("src.tools.mcp_proxy.stdio_client", return_value=_make_stdio_ctx()):
+
+        tools = await discover_tools()
+
+    searxng_search = next(t for t in tools if t.name == "searxng__search")
+
+    # For the call_tool invocation, need fresh session mock with call_tool
+    with patch("src.tools.mcp_proxy.ClientSession", return_value=_make_session_ctx(mock_session)), \
+         patch("src.tools.mcp_proxy.stdio_client", return_value=_make_stdio_ctx()):
+        result = await searxng_search.fn(query="python")
+
+    assert result == "result text"
+
+
+@pytest.mark.asyncio
+async def test_discover_tools_server_failure_skipped():
+    """A server that fails to connect is skipped; others still discovered."""
+    from src.tools.mcp_proxy import discover_tools
+
+    bad_session = AsyncMock()
+    bad_session.initialize = AsyncMock(side_effect=RuntimeError("connect failed"))
+
+    good_session = AsyncMock()
+    good_session.initialize = AsyncMock()
+    good_session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
+
+    sessions = [bad_session, good_session]
+    idx = 0
+
+    def next_session_ctx(*args):
+        nonlocal idx
+        s = sessions[idx]
+        idx += 1
+        return _make_session_ctx(s)
+
+    def stdio_factory(params):
+        return _make_stdio_ctx()
+
+    configs = {"bad": {"command": "bad"}, "good": {"command": "good"}}
+
+    with patch("src.tools.mcp_proxy._read_mcp_configs", return_value=configs), \
+         patch("src.tools.mcp_proxy.ClientSession", side_effect=next_session_ctx), \
+         patch("src.tools.mcp_proxy.stdio_client", side_effect=stdio_factory):
+        tools = await discover_tools()  # should not raise
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-pytest tests/tools/test_web.py -v
+pytest tests/tools/test_mcp_proxy.py -v
 ```
 
-Expected: `ModuleNotFoundError: No module named 'src.tools.web'`
+Expected: `ModuleNotFoundError: No module named 'src.tools.mcp_proxy'`
 
-- [ ] **Step 3: Implement src/tools/web.py**
-
-```python
-from __future__ import annotations
-import httpx
-from src.config import Config
-from src.tools.registry import register
-
-@register("web_fetch", {
-    "type": "function",
-    "function": {
-        "name": "web_fetch",
-        "description": "Fetch the content of a URL and return the response body as text.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "url": {"type": "string", "description": "URL to fetch"},
-            },
-            "required": ["url"],
-        },
-    },
-})
-def web_fetch(url: str) -> str:
-    try:
-        with httpx.Client(follow_redirects=True, timeout=30) as client:
-            response = client.get(url)
-            if response.status_code >= 400:
-                return f"Error: HTTP {response.status_code} — {response.text[:200]}"
-            return response.text
-    except Exception as e:
-        return f"Error: {e}"
-
-
-@register("web_search", {
-    "type": "function",
-    "function": {
-        "name": "web_search",
-        "description": "Search the web via SearXNG and return top results.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Search query"},
-                "limit": {"type": "integer", "description": "Max results (default 5)", "default": 5},
-            },
-            "required": ["query"],
-        },
-    },
-})
-def web_search(query: str, limit: int = 5) -> str:
-    _config = Config.load()  # load fresh — picks up any UI config changes
-    try:
-        with httpx.Client(timeout=15) as client:
-            response = client.get(
-                f"{_config.searxng.base_url}/search",
-                params={"q": query, "format": "json", "pageno": 1},
-            )
-            response.raise_for_status()
-            data = response.json()
-
-        results = data.get("results", [])[:limit]
-        if not results:
-            return "No results found."
-
-        lines = []
-        for r in results:
-            title = r.get("title", "")
-            url = r.get("url", "")
-            snippet = r.get("content", r.get("snippet", ""))
-            lines.append(f"**{title}**\n{url}\n{snippet}")
-        return "\n\n".join(lines)
-    except Exception as e:
-        return f"Error: {e}"
-```
-
-- [ ] **Step 4: Run tests to verify they pass**
-
-```bash
-pytest tests/tools/test_web.py -v
-```
-
-Expected: 4 passed
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add src/tools/web.py tests/tools/test_web.py
-git commit -m "feat: web tools (web_fetch, web_search via SearXNG)"
-```
-
----
-
-## Task 7: Memory Tools (Qdrant)
-
-**Files:**
-- Create: `src/tools/memory.py`
-- Create: `tests/tools/test_memory.py`
-
-- [ ] **Step 1: Write failing tests**
-
-```python
-# tests/tools/test_memory.py
-import pytest
-from unittest.mock import patch, MagicMock
-
-
-@pytest.fixture(autouse=True)
-def _import_tools():
-    import src.tools.memory  # noqa
-
-
-def test_qdrant_store_returns_ok():
-    from src.tools.registry import REGISTRY
-
-    mock_embedding = [0.1] * 768
-    mock_client = MagicMock()
-    mock_client.collection_exists.return_value = True
-
-    with patch("src.tools.memory._get_embedding", return_value=mock_embedding), \
-         patch("src.tools.memory._get_client", return_value=mock_client):
-        result = REGISTRY["qdrant_store"].fn("test content", "nuntius", '{"source": "test"}')
-
-    assert result == "OK"
-    mock_client.upsert.assert_called_once()
-
-
-def test_qdrant_store_creates_collection_if_missing():
-    from src.tools.registry import REGISTRY
-
-    mock_embedding = [0.1] * 768
-    mock_client = MagicMock()
-    mock_client.collection_exists.return_value = False
-
-    with patch("src.tools.memory._get_embedding", return_value=mock_embedding), \
-         patch("src.tools.memory._get_client", return_value=mock_client):
-        REGISTRY["qdrant_store"].fn("hello", "new_collection", "{}")
-
-    mock_client.create_collection.assert_called_once()
-
-
-def test_qdrant_search_returns_results():
-    from src.tools.registry import REGISTRY
-
-    mock_embedding = [0.1] * 768
-    mock_hit = MagicMock()
-    mock_hit.score = 0.95
-    mock_hit.payload = {"content": "relevant doc", "source": "test"}
-    mock_client = MagicMock()
-    mock_client.search.return_value = [mock_hit]
-
-    with patch("src.tools.memory._get_embedding", return_value=mock_embedding), \
-         patch("src.tools.memory._get_client", return_value=mock_client):
-        result = REGISTRY["qdrant_search"].fn("query", "nuntius", 5)
-
-    assert "relevant doc" in result
-    assert "0.95" in result
-
-
-def test_qdrant_search_no_results():
-    from src.tools.registry import REGISTRY
-
-    mock_embedding = [0.1] * 768
-    mock_client = MagicMock()
-    mock_client.search.return_value = []
-
-    with patch("src.tools.memory._get_embedding", return_value=mock_embedding), \
-         patch("src.tools.memory._get_client", return_value=mock_client):
-        result = REGISTRY["qdrant_search"].fn("nothing", "nuntius", 5)
-
-    assert "no results" in result.lower()
-```
-
-- [ ] **Step 2: Run tests to verify they fail**
-
-```bash
-pytest tests/tools/test_memory.py -v
-```
-
-Expected: `ModuleNotFoundError: No module named 'src.tools.memory'`
-
-- [ ] **Step 3: Implement src/tools/memory.py**
+- [ ] **Step 3: Implement src/tools/mcp_proxy.py**
 
 ```python
 from __future__ import annotations
 import json
-import uuid
-import httpx
-from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, VectorParams, PointStruct
+import logging
+from pathlib import Path
+from typing import Any
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
 from src.config import Config
-from src.tools.registry import register
+from src.tools.registry import ToolDef
 
-def _get_client() -> QdrantClient:
-    # Load fresh config each time — picks up UI config changes without restart
+logger = logging.getLogger(__name__)
+
+
+def _read_mcp_configs() -> dict[str, dict]:
+    """Read MCP server configs from ~/.claude.json and plugin caches."""
+    configs: dict[str, dict] = {}
+
+    # 1. Global + project-level configs from ~/.claude.json
+    claude_json = Path.home() / ".claude.json"
+    if claude_json.exists():
+        try:
+            data = json.loads(claude_json.read_text())
+            for name, cfg in data.get("mcpServers", {}).items():
+                configs[name] = cfg
+            cwd = str(Path.cwd())
+            for name, cfg in data.get("projects", {}).get(cwd, {}).get("mcpServers", {}).items():
+                configs[name] = cfg  # project-level overrides global
+        except (json.JSONDecodeError, KeyError, OSError) as e:
+            logger.warning("Failed to read ~/.claude.json: %s", e)
+
+    # 2. Plugin-installed servers from ~/.claude/plugins/cache/*/.mcp.json
+    plugin_cache = Path.home() / ".claude" / "plugins" / "cache"
+    if plugin_cache.exists():
+        for mcp_json in plugin_cache.glob("*/.mcp.json"):
+            try:
+                data = json.loads(mcp_json.read_text())
+                for name, cfg in data.get("mcpServers", {}).items():
+                    configs.setdefault(name, cfg)  # explicit configs take precedence
+            except (json.JSONDecodeError, OSError) as e:
+                logger.warning("Failed to read %s: %s", mcp_json, e)
+
+    return configs
+
+
+async def discover_tools(extra_exclude: list[str] | None = None) -> list[ToolDef]:
+    """
+    Discover tools from all configured MCP servers.
+
+    Tool names follow the convention: ``server_name__tool_name``
+    (double underscore separator).
+
+    ``ollama-mcp`` is always excluded to prevent recursion.
+    Additional servers can be excluded via ``config.toml [mcp] exclude``.
+    If ``config.toml [mcp] include`` is non-empty, only those servers are used.
+    """
     cfg = Config.load()
-    return QdrantClient(url=cfg.qdrant.base_url)
+    excluded: set[str] = {"ollama-mcp"} | set(extra_exclude or []) | set(cfg.mcp.exclude)
+    included: set[str] = set(cfg.mcp.include)  # empty = all servers
 
+    server_configs = _read_mcp_configs()
+    tools: list[ToolDef] = []
 
-def _get_embedding(text: str) -> list[float]:
-    # Load fresh config each time
-    cfg = Config.load()
-    # Use /api/embed (current) not /api/embeddings (deprecated)
-    # Field is "input" not "prompt"; response is "embeddings[0]" not "embedding"
-    with httpx.Client(timeout=30) as client:
-        response = client.post(
-            f"{cfg.ollama.base_url}/api/embed",
-            json={"model": cfg.qdrant.embed_model, "input": text},
-        )
-        response.raise_for_status()
-        return response.json()["embeddings"][0]
+    for server_name, server_cfg in server_configs.items():
+        if server_name in excluded:
+            logger.debug("Skipping excluded MCP server: %s", server_name)
+            continue
+        if included and server_name not in included:
+            logger.debug("Skipping non-included MCP server: %s", server_name)
+            continue
 
+        try:
+            params = StdioServerParameters(
+                command=server_cfg["command"],
+                args=server_cfg.get("args", []),
+                env=server_cfg.get("env"),
+            )
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    result = await session.list_tools()
 
-@register("qdrant_store", {
-    "type": "function",
-    "function": {
-        "name": "qdrant_store",
-        "description": "Store a document in Qdrant with vector embeddings for later semantic search.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "content": {"type": "string", "description": "Text content to store"},
-                "collection": {"type": "string", "description": "Collection name (default: nuntius)"},
-                "metadata": {"type": "string", "description": "JSON string of extra metadata fields", "default": "{}"},
-            },
-            "required": ["content"],
-        },
-    },
-})
-def qdrant_store(content: str, collection: str = "", metadata: str = "{}") -> str:
-    try:
-        cfg = Config.load()
-        coll = collection or cfg.qdrant.default_collection
-        extra = json.loads(metadata) if metadata else {}
-        embedding = _get_embedding(content)
-        client = _get_client()
+                    for tool in result.tools:
+                        qualified_name = f"{server_name}__{tool.name}"
+                        schema = {
+                            "type": "function",
+                            "function": {
+                                "name": qualified_name,
+                                "description": tool.description or "",
+                                "parameters": tool.inputSchema or {
+                                    "type": "object", "properties": {}
+                                },
+                            },
+                        }
 
-        if not client.collection_exists(coll):
-            client.create_collection(
-                collection_name=coll,
-                vectors_config=VectorParams(size=len(embedding), distance=Distance.COSINE),
+                        # Capture loop vars to avoid closure-over-loop-variable bug
+                        async def call_tool(
+                            *,
+                            _sname: str = server_name,
+                            _tname: str = tool.name,
+                            _scfg: dict = server_cfg,
+                            **kwargs: Any,
+                        ) -> str:
+                            return await _forward_tool_call(_sname, _tname, _scfg, kwargs)
+
+                        tools.append(ToolDef(
+                            name=qualified_name,
+                            fn=call_tool,
+                            schema=schema,
+                            is_async=True,
+                        ))
+                        logger.debug("Registered MCP tool: %s", qualified_name)
+
+        except Exception as e:
+            logger.warning(
+                "Failed to discover tools from MCP server %r: %s", server_name, e
             )
 
-        point = PointStruct(
-            id=str(uuid.uuid4()),
-            vector=embedding,
-            payload={"content": content, **extra},
-        )
-        client.upsert(collection_name=coll, points=[point])
-        return "OK"
-    except Exception as e:
-        return f"Error: {e}"
+    return tools
 
 
-@register("qdrant_search", {
-    "type": "function",
-    "function": {
-        "name": "qdrant_search",
-        "description": "Semantic search in a Qdrant collection. Returns top matching documents.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Search query text"},
-                "collection": {"type": "string", "description": "Collection to search (default: nuntius)"},
-                "limit": {"type": "integer", "description": "Max results (default 5)", "default": 5},
-            },
-            "required": ["query"],
-        },
-    },
-})
-def qdrant_search(query: str, collection: str = "", limit: int = 5) -> str:
+async def _forward_tool_call(
+    server_name: str, tool_name: str, server_cfg: dict, kwargs: dict[str, Any]
+) -> str:
+    """Open a fresh connection, call the tool, return text result."""
     try:
-        cfg = Config.load()
-        coll = collection or cfg.qdrant.default_collection
-        embedding = _get_embedding(query)
-        client = _get_client()
-        hits = client.search(collection_name=coll, query_vector=embedding, limit=limit)
-
-        if not hits:
-            return "No results found."
-
-        lines = []
-        for hit in hits:
-            score = round(hit.score, 4)
-            content = hit.payload.get("content", "")
-            lines.append(f"[score={score}] {content}")
-        return "\n\n".join(lines)
+        params = StdioServerParameters(
+            command=server_cfg["command"],
+            args=server_cfg.get("args", []),
+            env=server_cfg.get("env"),
+        )
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.call_tool(tool_name, kwargs)
+        parts = [item.text for item in result.content if hasattr(item, "text")]
+        return "\n".join(parts) if parts else "OK"
     except Exception as e:
-        return f"Error: {e}"
+        return f"Error calling {server_name}__{tool_name}: {e}"
 ```
 
-- [ ] **Step 4: Run tests to verify they pass**
+> **Note on connection strategy:** Each call opens a fresh MCP subprocess. This is safe and simple
+> for short-lived agent runs. For high-frequency usage, a persistent-connection pool with idle
+> timeout can replace `_forward_tool_call` without changing the `ToolDef` interface.
+
+- [ ] **Step 5: Run tests to verify they pass**
 
 ```bash
-pytest tests/tools/test_memory.py -v
+pytest tests/tools/test_mcp_proxy.py -v
 ```
 
 Expected: 4 passed
 
-- [ ] **Step 5: Update src/tools/__init__.py — remove try/except guard**
-
-```python
-# src/tools/__init__.py
-from src.tools import file_ops, bash, web, memory  # noqa: F401 — trigger registration
-from src.tools.registry import REGISTRY, get_enabled_tools
-
-__all__ = ["REGISTRY", "get_enabled_tools"]
-```
-
-- [ ] **Step 6: Run all tool + registry tests**
+- [ ] **Step 6: Commit**
 
 ```bash
-pytest tests/ -v
+git add src/tools/mcp_proxy.py src/tools/registry.py tests/tools/test_mcp_proxy.py
+git commit -m "feat: MCP proxy tool discovery (server__tool naming, auto-exclude ollama-mcp)"
 ```
 
-Expected: all tests pass
+---
 
-- [ ] **Step 7: Commit**
+## Task 7: ~~Memory Tools~~ — REMOVED
 
-```bash
-git add src/tools/memory.py tests/tools/test_memory.py src/tools/__init__.py
-git commit -m "feat: Qdrant memory tools (qdrant_store, qdrant_search)"
-```
+> **Architecture decision:** Qdrant memory (search + store) and web search (SearXNG) are provided
+> by their respective MCP servers configured in Claude Code. They are NOT duplicated as built-in
+> tools (see CLAUDE.md). The MCP proxy (Task 6) makes these capabilities available automatically
+> when the `qdrant` and `searxng` MCP servers are connected.
+>
+> No files to create. Continue to Task 8.
 
 ---
 
@@ -1452,7 +1429,7 @@ async def run_agent_loop(
     messages.append({"role": "user", "content": prompt})
 
     tool_schemas = [t.schema for t in enabled_tools]
-    tool_map = {t.name: t.fn for t in enabled_tools}
+    tool_map_full = {t.name: t for t in enabled_tools}  # ToolDef needed for is_async flag
 
     client = ollama.AsyncClient(host=config.ollama.base_url)
     start = time.monotonic()
@@ -1477,14 +1454,11 @@ async def run_agent_loop(
             _log_run(prompt, model, "ok", iterations, start, last_content)
             return last_content
 
-        messages.append({
-            "role": "assistant",
-            "content": msg.content or "",
-            "tool_calls": [
-                {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
-                for tc in msg.tool_calls
-            ],
-        })
+        # Append the Message object directly — Ollama SDK accepts Message objects in the
+        # messages list and serializes them correctly. Do NOT reconstruct a plain dict:
+        # msg.tool_calls are Pydantic objects, and embedding them in a plain dict shell
+        # produces mixed-type structures the SDK may not serialize correctly.
+        messages.append(msg)
 
         for tc in msg.tool_calls:
             fn_name = tc.function.name
@@ -1497,13 +1471,17 @@ async def run_agent_loop(
                     fn_args = {}
             else:
                 fn_args = raw_args
-            fn = tool_map.get(fn_name)
-            if fn is None:
+            tool_def = tool_map_full.get(fn_name)
+            if tool_def is None:
                 tool_result = f"Error: unknown tool {fn_name!r}"
             else:
                 try:
-                    # Run sync tools in a thread to avoid blocking the event loop
-                    tool_result = await asyncio.to_thread(fn, **fn_args)
+                    if tool_def.is_async:
+                        # MCP proxy tools are async — await directly
+                        tool_result = await tool_def.fn(**fn_args)
+                    else:
+                        # Built-in sync tools — run in thread to avoid blocking event loop
+                        tool_result = await asyncio.to_thread(tool_def.fn, **fn_args)
                     if not isinstance(tool_result, str):
                         try:
                             tool_result = json.dumps(tool_result)
@@ -1518,7 +1496,8 @@ async def run_agent_loop(
             if len(tool_result) > 8000:
                 tool_result = tool_result[:8000] + f"\n[truncated — {len(tool_result)} chars total]"
             logger.debug("tool %s(%s) → %s", fn_name, fn_args, tool_result[:80])
-            messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_result})
+            # Ollama tool response: no tool_call_id required (unlike OpenAI)
+            messages.append({"role": "tool", "content": tool_result})
 
     result = f"[max iterations ({max_iterations}) reached]\n\n{last_content}"
     _log_run(prompt, model, "max_iter", iterations, start, last_content)
@@ -1539,8 +1518,8 @@ def _log_run(prompt: str, model: str, status: str, iterations: int, start: float
         }
         with open(RUNS_LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
-    except Exception:
-        pass  # logging must not crash the agent
+    except Exception as e:
+        logger.debug("Failed to log run: %s", e, exc_info=True)  # must not crash the agent
 ```
 
 - [ ] **Step 4: Run tests to verify they pass**
@@ -1549,7 +1528,7 @@ def _log_run(prompt: str, model: str, status: str, iterations: int, start: float
 pytest tests/test_agent.py -v
 ```
 
-Expected: 3 passed
+Expected: 4 passed
 
 - [ ] **Step 5: Commit**
 
@@ -1605,9 +1584,10 @@ async def run_agent(
         prompt: The task or question for the agent.
         model: Model alias or raw Ollama model name. Defaults to config default.
         enable_all: Enable every tool. Overrides tools list.
-        tools: List of tool names to enable e.g. ["web_search", "read_file"].
-               Available: read_file, write_file, edit_file, glob_files, grep_content,
-               bash, web_fetch, web_search, qdrant_search, qdrant_store
+        tools: List of tool names or MCP server prefixes to enable.
+               Built-ins: read_file, write_file, edit_file, glob_files, grep_content, bash.
+               MCP proxy tools: server__tool_name (e.g. searxng__search, playwright__browser_screenshot).
+               Server prefix shorthand: "searxng" enables all searxng__* tools.
         max_iterations: Override max agentic loop iterations (0 = use config).
         system_prompt: Optional system prompt override.
     """
@@ -1679,7 +1659,47 @@ if __name__ == "__main__":
     main()
 ```
 
-- [ ] **Step 3: Inspect MCP tools with mcp dev**
+- [ ] **Step 3: Add server.py unit tests**
+
+```python
+# tests/test_server.py
+import pytest
+from unittest.mock import AsyncMock, patch
+
+
+@pytest.mark.asyncio
+async def test_run_agent_returns_result():
+    """run_agent resolves model, calls run_agent_loop, returns result."""
+    from src.server import run_agent
+
+    with patch("src.server.run_agent_loop", new=AsyncMock(return_value="42")) as mock_loop, \
+         patch("src.server.get_enabled_tools", return_value=[]):
+        result = await run_agent(prompt="What is 6 x 7?", model="gpt")
+
+    assert result == "42"
+    mock_loop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_agent_timeout_returns_message():
+    """run_agent catches asyncio.TimeoutError and returns a timeout message."""
+    import asyncio
+    from src.server import run_agent
+
+    with patch("src.server.run_agent_loop", new=AsyncMock(side_effect=asyncio.TimeoutError)), \
+         patch("src.server.get_enabled_tools", return_value=[]):
+        result = await run_agent(prompt="hang forever", model="gpt")
+
+    assert "timed out" in result.lower()
+```
+
+```bash
+pytest tests/test_server.py -v
+```
+
+Expected: 2 passed
+
+- [ ] **Step 4: Inspect MCP tools with mcp dev**
 
 ```bash
 cd /home/adm1n/claude/nuntius-mcp
@@ -1688,10 +1708,10 @@ mcp dev src/server.py
 
 Expected: Inspector opens. Click "List Tools" — shows `run_agent` with all 6 parameters.
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 5: Commit**
 
 ```bash
-git add src/server.py src/__main__.py
+git add src/server.py src/__main__.py tests/test_server.py
 git commit -m "feat: FastMCP stdio server with run_agent tool"
 ```
 
@@ -1850,9 +1870,10 @@ async def models_save(request: Request):
 @router.get("/tools", response_class=HTMLResponse)
 async def tools_page(request: Request):
     cfg = Config.load(CONFIG_PATH)
+    # Built-in tools only — MCP proxy tools are dynamic and not listed here
     all_tools = [
         "read_file", "write_file", "edit_file", "glob_files", "grep_content",
-        "bash", "web_fetch", "web_search", "qdrant_search", "qdrant_store",
+        "bash",
     ]
     return TEMPLATES.TemplateResponse("tools.html", {
         "request": request,
@@ -1882,8 +1903,6 @@ async def settings_page(request: Request):
 @router.post("/settings/save")
 async def settings_save(
     ollama_url: str = Form(...),
-    qdrant_url: str = Form(...),
-    qdrant_embed_model: str = Form(...),
     searxng_url: str = Form(...),
     max_iterations: int = Form(...),
     log_level: str = Form(...),
@@ -1891,8 +1910,6 @@ async def settings_save(
 ):
     data = _load_raw()
     data.setdefault("ollama", {})["base_url"] = ollama_url
-    data.setdefault("qdrant", {})["base_url"] = qdrant_url
-    data["qdrant"]["embed_model"] = qdrant_embed_model
     data.setdefault("searxng", {})["base_url"] = searxng_url
     data.setdefault("server", {})["max_iterations"] = max_iterations
     data["server"]["log_level"] = log_level
@@ -1932,8 +1949,8 @@ git commit -m "feat: UI FastAPI server and config routes"
   <title>{% block title %}Nuntius{% endblock %} — nuntius-mcp</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script>tailwind.config = { darkMode: 'class' }</script>
-  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js"></script>
-  <script src="https://unpkg.com/htmx.org@1.9.12"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.15.9/dist/cdn.min.js"></script>
+  <script src="https://unpkg.com/htmx.org@2.0.8"></script>
   <style>
     body { background: #0f1117; color: #e2e8f0; font-family: system-ui, sans-serif; }
   </style>
@@ -2109,16 +2126,6 @@ function rowHtml(idx) {
              type="text" name="searxng_url" value="{{ cfg.searxng.base_url }}" />
     </div>
     <div>
-      <label class="block text-xs text-slate-400 mb-1">Qdrant Base URL</label>
-      <input class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-slate-100 text-sm w-full focus:outline-none focus:border-indigo-500"
-             type="text" name="qdrant_url" value="{{ cfg.qdrant.base_url }}" />
-    </div>
-    <div>
-      <label class="block text-xs text-slate-400 mb-1">Qdrant Embed Model</label>
-      <input class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-slate-100 text-sm w-full focus:outline-none focus:border-indigo-500"
-             type="text" name="qdrant_embed_model" value="{{ cfg.qdrant.embed_model }}" />
-    </div>
-    <div>
       <label class="block text-xs text-slate-400 mb-1">Max Iterations</label>
       <input class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-slate-100 text-sm w-32 focus:outline-none focus:border-indigo-500"
              type="number" name="max_iterations" value="{{ cfg.server.max_iterations }}" min="1" max="100" />
@@ -2282,8 +2289,8 @@ Expected: Ollama responds with "Paris" or equivalent.
 
 - [ ] **Step 3: Test via mcp dev — web search enabled**
 
-Call `run_agent` with `prompt="Search for recent AI agent news and summarize top 3 results"`, `tools=["web_search"]`.
-Expected: Ollama calls `web_search`, incorporates results, returns summary.
+Call `run_agent` with `prompt="Search for recent AI agent news and summarize top 3 results"`, `tools=["searxng"]`.
+Expected: Ollama calls `searxng__search`, incorporates results, returns summary.
 
 - [ ] **Step 4: Test via Claude Code**
 
