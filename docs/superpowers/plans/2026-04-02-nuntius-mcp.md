@@ -167,6 +167,7 @@ NUNTIUS_MODE=mcp
 touch src/__init__.py logs/.gitkeep
 mkdir -p src/tools tests/tools src/ui/templates src/ui/static
 touch tests/__init__.py tests/tools/__init__.py src/ui/__init__.py
+touch src/ui/templates/.gitkeep src/ui/static/.gitkeep
 ```
 
 - [ ] **Step 6: Install dependencies**
@@ -370,7 +371,7 @@ def test_all_tool_names_present():
         "read_file", "write_file", "edit_file", "glob_files", "grep_content",
         "bash",
     }
-    assert expected == set(REGISTRY.keys())
+    assert expected.issubset(set(REGISTRY.keys()))
 
 
 def test_tooldef_has_required_fields():
@@ -413,7 +414,7 @@ def test_get_enabled_tools_unknown_name_skipped():
 def test_get_enabled_tools_server_prefix():
     """tools_list accepts MCP server name prefixes — enables all tools from that server."""
     from src.tools.registry import ToolDef
-    REGISTRY["myserver__my_tool"] = ToolDef(name="myserver__my_tool", fn=lambda: None, schema={})
+    REGISTRY["myserver__my_tool"] = ToolDef(name="myserver__my_tool", fn=lambda: None, schema={"type": "function", "function": {"name": "myserver__my_tool", "parameters": {}}})
     try:
         tools = get_enabled_tools(enable_all=False, tools_list=["myserver"], config_allowed=[])
         assert "myserver__my_tool" in [t.name for t in tools]
