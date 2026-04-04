@@ -119,7 +119,7 @@ base_url = "http://10.0.0.8:8888"
 
 [ui]
 port = 7860
-host = "0.0.0.0"
+host = "127.0.0.1"  # localhost only — change to "0.0.0.0" to expose on LAN (no auth implemented)
 
 [models]
 default = "gpt"
@@ -281,7 +281,7 @@ class SearXNGConfig(BaseModel):
 
 class UIConfig(BaseModel):
     port: int = 7860
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"  # localhost only by default — set "0.0.0.0" to expose on LAN (no auth)
 
 
 class ModelsConfig(BaseModel):
@@ -1465,7 +1465,11 @@ async def run_agent_loop(
         if tool_schemas:
             kwargs["tools"] = tool_schemas
 
-        response = await client.chat(**kwargs)
+        try:
+            response = await client.chat(**kwargs)
+        except Exception as e:
+            _log_run(prompt, model, "error", iterations, start, str(e))
+            return f"Error: Ollama request failed — {e}"
         msg = response.message
         last_content = msg.content or ""
 
@@ -1510,6 +1514,9 @@ async def run_agent_loop(
                 except Exception as e:
                     tool_result = f"Error: {e}"
 
+            # Truncate large tool outputs to avoid context window overflow
+            if len(tool_result) > 8000:
+                tool_result = tool_result[:8000] + f"\n[truncated — {len(tool_result)} chars total]"
             logger.debug("tool %s(%s) → %s", fn_name, fn_args, tool_result[:80])
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_result})
 
@@ -1573,10 +1580,11 @@ from src.agent import run_agent_loop
 
 logger = logging.getLogger(__name__)
 mcp = FastMCP("nuntius-mcp")
-_config = Config.load()
 
+# Configure logging using startup config — log level changes via UI require restart
+_startup_config = Config.load()
 logging.basicConfig(
-    level=getattr(logging, _config.server.log_level.upper(), logging.INFO),
+    level=getattr(logging, _startup_config.server.log_level.upper(), logging.INFO),
     stream=sys.stderr,  # CRITICAL: stdout is used for MCP JSON-RPC — never log there
 )
 
@@ -1603,12 +1611,14 @@ async def run_agent(
         max_iterations: Override max agentic loop iterations (0 = use config).
         system_prompt: Optional system prompt override.
     """
+    # Load fresh config on each call — picks up UI changes (mtime-cached, ~0 cost if unchanged)
+    cfg = Config.load()
     tools_list = tools if tools is not None else []
-    resolved_model = _config.resolve_model(model)
+    resolved_model = cfg.resolve_model(model)
     enabled_tools = get_enabled_tools(
         enable_all=enable_all,
         tools_list=tools_list,
-        config_allowed=_config.tools.allowed,
+        config_allowed=cfg.tools.allowed,
     )
 
     logger.info(
@@ -1618,7 +1628,7 @@ async def run_agent(
         enable_all,
     )
 
-    iters = max_iterations if max_iterations > 0 else _config.server.max_iterations
+    iters = max_iterations if max_iterations > 0 else cfg.server.max_iterations
     timeout_s = iters * 120  # generous per-iteration budget
     try:
         return await asyncio.wait_for(
@@ -1628,7 +1638,7 @@ async def run_agent(
                 enabled_tools=enabled_tools,
                 max_iterations=iters,
                 system_prompt=system_prompt,
-                config=_config,
+                config=cfg,
             ),
             timeout=timeout_s,
         )
