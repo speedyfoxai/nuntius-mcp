@@ -1230,7 +1230,7 @@ pytest tests/tools/test_mcp_proxy.py -v
 
 Expected: 4 passed
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 5: Commit**
 
 ```bash
 git add src/tools/mcp_proxy.py src/tools/registry.py tests/tools/test_mcp_proxy.py
@@ -2011,7 +2011,7 @@ git commit -m "feat: UI FastAPI server and config routes"
         <div class="font-mono text-indigo-400">{{ run.model }}</div>
         <div class="text-slate-500">{{ run.iterations }} iter · {{ run.duration_ms }}ms</div>
         <div class="{% if run.status == 'ok' %}text-green-400{% else %}text-yellow-400{% endif %}">{{ run.status }}</div>
-        <div class="text-slate-600">{{ run.timestamp[:19].replace('T', ' ') }}</div>
+        <div class="text-slate-600">{{ run.timestamp[:19] | replace('T', ' ') }}</div>
       </div>
     </div>
   </div>
