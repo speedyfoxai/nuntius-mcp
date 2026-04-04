@@ -75,7 +75,7 @@ requires-python = ">=3.11"
 dependencies = [
     "mcp[cli]>=1.2.0",
     "ollama>=0.4.0",
-    "qdrant-client>=1.9.0",
+    "qdrant-client>=2.0.0",
     "httpx>=0.27.0",
     "fastapi>=0.111.0",
     "uvicorn>=0.30.0",
@@ -300,7 +300,9 @@ class Config(BaseModel):
     tools: ToolsConfig = ToolsConfig()
 
     @classmethod
-    def load(cls, path: Path = Path("config/config.toml")) -> "Config":
+    def load(cls, path: Path | None = None) -> "Config":
+        if path is None:
+            path = Path(__file__).parent.parent / "config" / "config.toml"
         if not path.exists():
             return cls()
         with open(path, "rb") as f:
@@ -454,12 +456,16 @@ def get_enabled_tools(
 
 ```python
 # src/tools/__init__.py
+import logging
 from src.tools.registry import REGISTRY, get_enabled_tools
 
-try:
-    from src.tools import file_ops, bash, web, memory  # noqa: F401
-except ImportError:
-    pass
+logger = logging.getLogger(__name__)
+
+for _mod in ["file_ops", "bash", "web", "memory"]:
+    try:
+        __import__(f"src.tools.{_mod}")
+    except ImportError as e:
+        logger.warning("Tool module %s failed to import: %s", _mod, e)
 
 __all__ = ["REGISTRY", "get_enabled_tools"]
 ```
@@ -926,9 +932,6 @@ import httpx
 from src.config import Config
 from src.tools.registry import register
 
-_config = Config.load()
-
-
 @register("web_fetch", {
     "type": "function",
     "function": {
@@ -970,6 +973,7 @@ def web_fetch(url: str) -> str:
     },
 })
 def web_search(query: str, limit: int = 5) -> str:
+    _config = Config.load()  # load fresh — picks up any UI config changes
     try:
         with httpx.Client(timeout=15) as client:
             response = client.get(
@@ -1111,26 +1115,21 @@ from qdrant_client.models import Distance, VectorParams, PointStruct
 from src.config import Config
 from src.tools.registry import register
 
-_config = Config.load()
-
-
-_qdrant_client: QdrantClient | None = None
-
-
 def _get_client() -> QdrantClient:
-    global _qdrant_client
-    if _qdrant_client is None:
-        _qdrant_client = QdrantClient(url=_config.qdrant.base_url)
-    return _qdrant_client
+    # Load fresh config each time — picks up UI config changes without restart
+    cfg = Config.load()
+    return QdrantClient(url=cfg.qdrant.base_url)
 
 
 def _get_embedding(text: str) -> list[float]:
+    # Load fresh config each time
+    cfg = Config.load()
     # Use /api/embed (current) not /api/embeddings (deprecated)
     # Field is "input" not "prompt"; response is "embeddings[0]" not "embedding"
     with httpx.Client(timeout=30) as client:
         response = client.post(
-            f"{_config.ollama.base_url}/api/embed",
-            json={"model": _config.qdrant.embed_model, "input": text},
+            f"{cfg.ollama.base_url}/api/embed",
+            json={"model": cfg.qdrant.embed_model, "input": text},
         )
         response.raise_for_status()
         return response.json()["embeddings"][0]
@@ -1154,7 +1153,8 @@ def _get_embedding(text: str) -> list[float]:
 })
 def qdrant_store(content: str, collection: str = "", metadata: str = "{}") -> str:
     try:
-        coll = collection or _config.qdrant.default_collection
+        cfg = Config.load()
+        coll = collection or cfg.qdrant.default_collection
         extra = json.loads(metadata) if metadata else {}
         embedding = _get_embedding(content)
         client = _get_client()
@@ -1194,7 +1194,8 @@ def qdrant_store(content: str, collection: str = "", metadata: str = "{}") -> st
 })
 def qdrant_search(query: str, collection: str = "", limit: int = 5) -> str:
     try:
-        coll = collection or _config.qdrant.default_collection
+        cfg = Config.load()
+        coll = collection or cfg.qdrant.default_collection
         embedding = _get_embedding(query)
         client = _get_client()
         hits = client.search(collection_name=coll, query_vector=embedding, limit=limit)
@@ -1420,7 +1421,7 @@ from src.config import Config
 from src.tools.registry import ToolDef
 
 logger = logging.getLogger(__name__)
-RUNS_LOG = Path("logs/runs.jsonl")
+RUNS_LOG = Path(__file__).parent.parent / "logs" / "runs.jsonl"
 
 
 async def run_agent_loop(
@@ -1458,11 +1459,11 @@ async def run_agent_loop(
             _log_run(prompt, model, "ok", iterations, start, last_content)
             return last_content
 
-        # Do NOT include content when tool_calls are present — confuses the model
         messages.append({
             "role": "assistant",
+            "content": msg.content or "",
             "tool_calls": [
-                {"function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+                {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
                 for tc in msg.tool_calls
             ],
         })
@@ -1486,12 +1487,17 @@ async def run_agent_loop(
                     # Run sync tools in a thread to avoid blocking the event loop
                     tool_result = await asyncio.to_thread(fn, **fn_args)
                     if not isinstance(tool_result, str):
-                        tool_result = json.dumps(tool_result)
+                        try:
+                            tool_result = json.dumps(tool_result)
+                        except (TypeError, ValueError):
+                            tool_result = str(tool_result)
+                except TypeError as e:
+                    tool_result = f"Error: bad arguments for {fn_name!r}: {e}"
                 except Exception as e:
                     tool_result = f"Error: {e}"
 
             logger.debug("tool %s(%s) → %s", fn_name, fn_args, tool_result[:80])
-            messages.append({"role": "tool", "content": tool_result})
+            messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_result})
 
     result = f"[max iterations ({max_iterations}) reached]\n\n{last_content}"
     _log_run(prompt, model, "max_iter", iterations, start, last_content)
@@ -1565,7 +1571,7 @@ async def run_agent(
     prompt: str,
     model: str = "",
     enable_all: bool = False,
-    tools: list[str] | None = None,
+    tools: list[str] = [],
     max_iterations: int = 0,
     system_prompt: str = "",
 ) -> str:
@@ -1745,8 +1751,8 @@ from src.config import Config
 
 router = APIRouter()
 TEMPLATES = Jinja2Templates(directory=Path(__file__).parent / "templates")
-CONFIG_PATH = Path("config/config.toml")
-RUNS_LOG = Path("logs/runs.jsonl")
+CONFIG_PATH = Path(__file__).parent.parent.parent / "config" / "config.toml"
+RUNS_LOG = Path(__file__).parent.parent.parent / "logs" / "runs.jsonl"
 
 
 def _load_raw() -> dict:
@@ -1757,9 +1763,13 @@ def _load_raw() -> dict:
 
 
 def _save_raw(data: dict) -> None:
+    import os, tempfile
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_PATH, "wb") as f:
-        tomli_w.dump(data, f)
+    # Atomic write: write to temp file then rename to prevent partial reads
+    with tempfile.NamedTemporaryFile("wb", dir=CONFIG_PATH.parent, delete=False, suffix=".tmp") as tmp:
+        tomli_w.dump(data, tmp)
+        tmp_path = tmp.name
+    os.replace(tmp_path, CONFIG_PATH)
 
 
 @router.get("/", response_class=HTMLResponse)
@@ -1889,7 +1899,7 @@ git commit -m "feat: UI FastAPI server and config routes"
   <title>{% block title %}Nuntius{% endblock %} — nuntius-mcp</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script>tailwind.config = { darkMode: 'class' }</script>
-  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js"></script>
   <script src="https://unpkg.com/htmx.org@1.9.12"></script>
   <style>
     body { background: #0f1117; color: #e2e8f0; font-family: system-ui, sans-serif; }
@@ -2169,7 +2179,7 @@ services:
     volumes:
       - ./config:/app/config:ro
       - ./logs:/app/logs:rw
-    network_mode: "host"
+    network_mode: "host"  # Linux only — gives container access to LAN services (Ollama, Qdrant, SearXNG)
     restart: unless-stopped
 
   nuntius-ui:
@@ -2181,7 +2191,7 @@ services:
     volumes:
       - ./config:/app/config:rw
       - ./logs:/app/logs:rw
-    network_mode: "host"
+    network_mode: "host"  # Linux only — does not work on Docker Desktop (Mac/Windows)
     restart: unless-stopped
     profiles: ["ui"]
 ```
