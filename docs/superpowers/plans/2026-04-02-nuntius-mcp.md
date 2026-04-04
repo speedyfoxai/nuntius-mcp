@@ -226,15 +226,15 @@ allowed = ["bash"]
     assert cfg.tools.enable_all is True
 
 def test_resolve_model_alias():
-    cfg = Config.load(Path("config/config.toml"))
+    cfg = Config.load(Path(__file__).parent.parent / "config" / "config.toml")
     assert cfg.resolve_model("gpt") == "gpt-oss:120b"
 
 def test_resolve_model_raw_passthrough():
-    cfg = Config.load(Path("config/config.toml"))
+    cfg = Config.load(Path(__file__).parent.parent / "config" / "config.toml")
     assert cfg.resolve_model("qwen2.5:72b") == "qwen2.5:72b"
 
 def test_resolve_model_empty_uses_default():
-    cfg = Config.load(Path("config/config.toml"))
+    cfg = Config.load(Path(__file__).parent.parent / "config" / "config.toml")
     resolved = cfg.resolve_model("")
     assert resolved == cfg.resolve_model(cfg.models.default)
 ```
@@ -2218,7 +2218,9 @@ COPY config/ ./config/
 RUN mkdir -p /app/logs
 
 # Run as non-root user — important since bash tool can execute shell commands
-RUN useradd -m -u 1000 nuntius && chown -R nuntius:nuntius /app
+ARG APP_UID=1000
+ARG APP_GID=1000
+RUN groupadd -g ${APP_GID} nuntius && useradd -m -u ${APP_UID} -g ${APP_GID} nuntius && chown -R nuntius:nuntius /app
 USER nuntius
 
 ENV NUNTIUS_MODE=mcp
@@ -2260,7 +2262,19 @@ services:
     profiles: ["ui"]
 ```
 
-- [ ] **Step 3: Build image**
+- [ ] **Step 3: Ensure host config directory exists before starting containers**
+
+```bash
+# The docker-compose volume ./config:/app/config will mask the image's baked-in config.toml
+# if ./config/ doesn't exist on the host. Create it from the project config first.
+cp -r config/ ./config 2>/dev/null || true
+```
+
+> **Warning:** If `./config/config.toml` is missing when the containers start, Docker creates an empty
+> host directory, the volume mount hides the image's baked-in config, and `Config.load()` falls back to
+> defaults silently. Always ensure `./config/config.toml` exists on the host before running Docker.
+
+- [ ] **Step 4: Build image**
 
 ```bash
 cd /home/adm1n/claude/nuntius-mcp
@@ -2269,7 +2283,7 @@ docker build -t nuntius-mcp .
 
 Expected: Build completes with no errors.
 
-- [ ] **Step 4: Start UI container**
+- [ ] **Step 5: Start UI container**
 
 ```bash
 cp .env.example .env
@@ -2278,7 +2292,7 @@ docker compose --profile ui up nuntius-ui -d
 
 Expected: UI at `http://localhost:7860` — all pages load.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
 git add Dockerfile docker-compose.yml
