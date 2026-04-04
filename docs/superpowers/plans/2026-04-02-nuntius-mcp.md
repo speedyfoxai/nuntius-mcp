@@ -389,7 +389,7 @@ def test_get_enabled_tools_all_off_by_default():
 
 def test_get_enabled_tools_enable_all():
     tools = get_enabled_tools(enable_all=True, tools_list=[], config_allowed=[])
-    assert len(tools) == 6  # 5 file_ops + bash
+    assert len(tools) >= 6  # at least 5 file_ops + bash; REGISTRY may contain additional tools
 
 
 def test_get_enabled_tools_granular():
@@ -1613,7 +1613,7 @@ async def run_agent(
         REGISTRY[t.name] = t
 
     enabled_tools = get_enabled_tools(
-        enable_all=enable_all,
+        enable_all=enable_all or cfg.tools.enable_all,
         tools_list=tools_list,
         config_allowed=cfg.tools.allowed,
     )
