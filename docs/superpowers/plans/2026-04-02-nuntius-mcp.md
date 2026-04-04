@@ -181,7 +181,6 @@ Expected: packages installed without errors.
 - [ ] **Step 7: Commit**
 
 ```bash
-git init
 git add pyproject.toml config/config.toml .gitignore .env.example src/__init__.py src/ui/__init__.py logs/.gitkeep tests/__init__.py tests/tools/__init__.py
 git commit -m "feat: project scaffolding and config"
 ```
@@ -938,7 +937,6 @@ def _make_stdio_ctx(read=None, write=None) -> AsyncMock:
     return cm
 
 
-@pytest.mark.asyncio
 async def test_discover_tools_returns_tool_defs():
     """discover_tools returns ToolDefs with server__tool naming."""
     from src.tools.mcp_proxy import discover_tools
@@ -962,7 +960,6 @@ async def test_discover_tools_returns_tool_defs():
     assert "playwright__browser_screenshot" in names
 
 
-@pytest.mark.asyncio
 async def test_discover_tools_excludes_ollama_mcp():
     """ollama-mcp is always excluded to prevent recursion."""
     from src.tools.mcp_proxy import discover_tools
@@ -989,7 +986,6 @@ async def test_discover_tools_excludes_ollama_mcp():
     assert call_count == 1
 
 
-@pytest.mark.asyncio
 async def test_call_mcp_tool_returns_text():
     """Tool callables forward to MCP server and return text content."""
     from src.tools.mcp_proxy import discover_tools
@@ -1025,7 +1021,6 @@ async def test_call_mcp_tool_returns_text():
     assert result == "result text"
 
 
-@pytest.mark.asyncio
 async def test_discover_tools_server_failure_skipped():
     """A server that fails to connect is skipped; others still discovered."""
     from src.tools.mcp_proxy import discover_tools
@@ -1227,15 +1222,7 @@ async def _forward_tool_call(
 > for short-lived agent runs. For high-frequency usage, a persistent-connection pool with idle
 > timeout can replace `_forward_tool_call` without changing the `ToolDef` interface.
 
-- [ ] **Step 4: Run tests to verify they fail**
-
-```bash
-pytest tests/tools/test_mcp_proxy.py -v
-```
-
-Expected: 4 errors/failures (module exists but tests verify behaviour against mocks — confirm no import errors).
-
-- [ ] **Step 5: Run tests to verify they pass**
+- [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
 pytest tests/tools/test_mcp_proxy.py -v
@@ -1287,7 +1274,6 @@ def make_response(content="", tool_calls=None):
     return resp
 
 
-@pytest.mark.asyncio
 async def test_agent_no_tools_returns_content():
     from src.agent import run_agent_loop
     cfg = Config()
@@ -1309,7 +1295,6 @@ async def test_agent_no_tools_returns_content():
     assert result == "Paris"
 
 
-@pytest.mark.asyncio
 async def test_agent_executes_tool_call():
     from src.agent import run_agent_loop
     from src.tools.registry import ToolDef
@@ -1348,7 +1333,6 @@ async def test_agent_executes_tool_call():
     assert client.chat.call_count == 2
 
 
-@pytest.mark.asyncio
 async def test_agent_arguments_as_json_string():
     """Ollama SDK may return tool arguments as a JSON string — must be parsed."""
     from src.agent import run_agent_loop
@@ -1383,7 +1367,6 @@ async def test_agent_arguments_as_json_string():
     assert result == "Parsed correctly"
 
 
-@pytest.mark.asyncio
 async def test_agent_max_iterations_guard():
     from src.agent import run_agent_loop
     from src.tools.registry import ToolDef
@@ -1700,7 +1683,6 @@ import pytest
 from unittest.mock import AsyncMock, patch
 
 
-@pytest.mark.asyncio
 async def test_run_agent_returns_result():
     """run_agent resolves model, calls run_agent_loop, returns result."""
     from src.server import run_agent
@@ -1714,7 +1696,6 @@ async def test_run_agent_returns_result():
     mock_loop.assert_awaited_once()
 
 
-@pytest.mark.asyncio
 async def test_run_agent_timeout_returns_message():
     """run_agent catches asyncio.TimeoutError and returns a timeout message."""
     import asyncio
@@ -1811,7 +1792,6 @@ from __future__ import annotations
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 
 
 def create_app() -> FastAPI:
@@ -1829,6 +1809,8 @@ def create_app() -> FastAPI:
 ```python
 from __future__ import annotations
 import json
+import os
+import tempfile
 import tomllib
 import tomli_w
 from pathlib import Path
@@ -1851,7 +1833,6 @@ def _load_raw() -> dict:
 
 
 def _save_raw(data: dict) -> None:
-    import os, tempfile
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     # Atomic write: write to temp file then rename to prevent partial reads
     with tempfile.NamedTemporaryFile("wb", dir=CONFIG_PATH.parent, delete=False, suffix=".tmp") as tmp:
