@@ -181,7 +181,7 @@ Expected: packages installed without errors.
 
 ```bash
 git init
-git add pyproject.toml config/config.toml .gitignore .env.example src/__init__.py logs/.gitkeep tests/__init__.py tests/tools/__init__.py
+git add pyproject.toml config/config.toml .gitignore .env.example src/__init__.py src/ui/__init__.py logs/.gitkeep tests/__init__.py tests/tools/__init__.py
 git commit -m "feat: project scaffolding and config"
 ```
 
@@ -251,9 +251,13 @@ Expected: `ModuleNotFoundError: No module named 'src.config'`
 
 ```python
 from __future__ import annotations
+import time
 import tomllib
 from pathlib import Path
 from pydantic import BaseModel
+
+_cache: tuple[float, "Config"] | None = None  # (mtime, config)
+_CACHE_TTL = 5.0  # seconds — re-read config if file changed
 
 
 class ServerConfig(BaseModel):
@@ -301,13 +305,22 @@ class Config(BaseModel):
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
+        global _cache
         if path is None:
             path = Path(__file__).parent.parent / "config" / "config.toml"
         if not path.exists():
             return cls()
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return cls()
+        if _cache is not None and _cache[0] == mtime:
+            return _cache[1]
         with open(path, "rb") as f:
             data = tomllib.load(f)
-        return cls.model_validate(data)
+        cfg = cls.model_validate(data)
+        _cache = (mtime, cfg)
+        return cfg
 
     def resolve_model(self, model: str) -> str:
         if not model:
@@ -887,7 +900,8 @@ def test_web_search(monkeypatch):
     from src.tools.registry import REGISTRY
     from src.config import Config
     cfg = Config()
-    monkeypatch.setattr("src.tools.web._config", cfg)
+    # Patch Config.load() since web_search calls it directly each invocation
+    monkeypatch.setattr("src.tools.web.Config", lambda: cfg)
 
     mock_response = {
         "results": [
@@ -907,7 +921,7 @@ def test_web_search_no_results(monkeypatch):
     from src.tools.registry import REGISTRY
     from src.config import Config
     cfg = Config()
-    monkeypatch.setattr("src.tools.web._config", cfg)
+    monkeypatch.setattr("src.tools.web.Config", lambda: cfg)
 
     respx.get(f"{cfg.searxng.base_url}/search").mock(
         return_value=httpx.Response(200, json={"results": []})
@@ -1549,6 +1563,7 @@ git commit -m "feat: Ollama agentic loop with tool execution and run logging"
 
 ```python
 from __future__ import annotations
+import asyncio
 import logging
 import sys
 from mcp.server.fastmcp import FastMCP
@@ -1571,7 +1586,7 @@ async def run_agent(
     prompt: str,
     model: str = "",
     enable_all: bool = False,
-    tools: list[str] = [],
+    tools: list[str] | None = None,
     max_iterations: int = 0,
     system_prompt: str = "",
 ) -> str:
@@ -1588,10 +1603,11 @@ async def run_agent(
         max_iterations: Override max agentic loop iterations (0 = use config).
         system_prompt: Optional system prompt override.
     """
+    tools_list = tools if tools is not None else []
     resolved_model = _config.resolve_model(model)
     enabled_tools = get_enabled_tools(
         enable_all=enable_all,
-        tools_list=tools or [],
+        tools_list=tools_list,
         config_allowed=_config.tools.allowed,
     )
 
@@ -1603,14 +1619,21 @@ async def run_agent(
     )
 
     iters = max_iterations if max_iterations > 0 else _config.server.max_iterations
-    return await run_agent_loop(
-        prompt=prompt,
-        model=resolved_model,
-        enabled_tools=enabled_tools,
-        max_iterations=iters,
-        system_prompt=system_prompt,
-        config=_config,
-    )
+    timeout_s = iters * 120  # generous per-iteration budget
+    try:
+        return await asyncio.wait_for(
+            run_agent_loop(
+                prompt=prompt,
+                model=resolved_model,
+                enabled_tools=enabled_tools,
+                max_iterations=iters,
+                system_prompt=system_prompt,
+                config=_config,
+            ),
+            timeout=timeout_s,
+        )
+    except asyncio.TimeoutError:
+        return f"[Agent timed out after {timeout_s}s]"
 
 
 def serve():
@@ -2157,9 +2180,13 @@ COPY src/ ./src/
 # Install dependencies
 RUN uv pip install --system -e "." --no-cache
 
-# Copy default config and ensure logs dir exists
+# Copy default config, templates, static assets; ensure logs dir exists
 COPY config/ ./config/
 RUN mkdir -p /app/logs
+
+# Run as non-root user — important since bash tool can execute shell commands
+RUN useradd -m -u 1000 nuntius && chown -R nuntius:nuntius /app
+USER nuntius
 
 ENV NUNTIUS_MODE=mcp
 
