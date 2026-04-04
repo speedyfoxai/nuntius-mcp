@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.11+, FastMCP (mcp[cli]), ollama, httpx, FastAPI, uvicorn, Jinja2, pytest
 
-> **Reference:** For Python code examples and patterns during implementation, query the `python_kb` Qdrant collection via `qdrant_search(query, collection="python_kb")`.
+> **Reference:** For Python code examples and patterns during implementation, query the `python_kb` Qdrant collection via the `qdrant` MCP server tool (e.g. `qdrant__query` or equivalent, depending on which qdrant MCP server is configured).
 
 ---
 
@@ -912,6 +912,8 @@ Expected: existing tests still pass (default `is_async=False` is backward-compat
 
 - [ ] **Step 2: Write failing tests**
 
+> Complete Step 3 (implement `mcp_proxy.py`) before running tests — the test file references the module.
+
 ```python
 # tests/tools/test_mcp_proxy.py
 import json
@@ -1091,9 +1093,15 @@ def _read_mcp_configs() -> dict[str, dict]:
             data = json.loads(claude_json.read_text())
             for name, cfg in data.get("mcpServers", {}).items():
                 configs[name] = cfg
+            # NOTE: project-level MCP servers are keyed by the *Claude Code workspace path*
+            # (the directory Claude Code has open), NOT nuntius-mcp's own cwd.
+            # In practice, the workspace path is the parent of nuntius-mcp's cwd
+            # (e.g., /home/adm1n/claude when nuntius-mcp cwd is /home/adm1n/claude/nuntius-mcp).
+            # Using nuntius-mcp's own cwd is a best-effort fallback; most MCP servers
+            # should be configured globally (in ~/.claude/settings.json mcpServers) to be reliably proxied.
             cwd = str(Path.cwd())
             for name, cfg in data.get("projects", {}).get(cwd, {}).get("mcpServers", {}).items():
-                configs[name] = cfg  # project-level overrides global
+                configs[name] = cfg  # project-level overrides global (may not match in all setups)
         except (json.JSONDecodeError, KeyError, OSError) as e:
             logger.warning("Failed to read ~/.claude.json: %s", e)
 
@@ -1210,6 +1218,14 @@ async def _forward_tool_call(
 > **Note on connection strategy:** Each call opens a fresh MCP subprocess. This is safe and simple
 > for short-lived agent runs. For high-frequency usage, a persistent-connection pool with idle
 > timeout can replace `_forward_tool_call` without changing the `ToolDef` interface.
+
+- [ ] **Step 4: Run tests to verify they fail**
+
+```bash
+pytest tests/tools/test_mcp_proxy.py -v
+```
+
+Expected: 4 errors/failures (module exists but tests verify behaviour against mocks — confirm no import errors).
 
 - [ ] **Step 5: Run tests to verify they pass**
 
@@ -1454,10 +1470,10 @@ async def run_agent_loop(
             _log_run(prompt, model, "ok", iterations, start, last_content)
             return last_content
 
-        # Append the Message object directly — Ollama SDK accepts Message objects in the
-        # messages list and serializes them correctly. Do NOT reconstruct a plain dict:
-        # msg.tool_calls are Pydantic objects, and embedding them in a plain dict shell
-        # produces mixed-type structures the SDK may not serialize correctly.
+        # Append the Message object directly — Ollama SDK accepts both dicts and Message
+        # objects in the messages list and coerces each element independently. Appending
+        # the raw Message avoids the Pydantic-objects-in-plain-dict serialization hazard.
+        # If a future SDK version requires a uniform list type, switch to msg.model_dump().
         messages.append(msg)
 
         for tc in msg.tool_calls:
@@ -1555,6 +1571,7 @@ import sys
 from mcp.server.fastmcp import FastMCP
 from src.config import Config
 from src.tools import REGISTRY, get_enabled_tools
+from src.tools.mcp_proxy import discover_tools
 from src.agent import run_agent_loop
 
 logger = logging.getLogger(__name__)
@@ -1595,6 +1612,14 @@ async def run_agent(
     cfg = Config.load()
     tools_list = tools if tools is not None else []
     resolved_model = cfg.resolve_model(model)
+
+    # Discover MCP proxy tools and merge into REGISTRY so get_enabled_tools can find them.
+    # This runs on every call so newly connected MCP servers are picked up without restart.
+    # discover_tools() is fast when servers haven't changed (process spawn is the cost).
+    mcp_proxy_tools = await discover_tools()
+    for t in mcp_proxy_tools:
+        REGISTRY[t.name] = t
+
     enabled_tools = get_enabled_tools(
         enable_all=enable_all,
         tools_list=tools_list,
@@ -1673,6 +1698,7 @@ async def test_run_agent_returns_result():
     from src.server import run_agent
 
     with patch("src.server.run_agent_loop", new=AsyncMock(return_value="42")) as mock_loop, \
+         patch("src.server.discover_tools", new=AsyncMock(return_value=[])), \
          patch("src.server.get_enabled_tools", return_value=[]):
         result = await run_agent(prompt="What is 6 x 7?", model="gpt")
 
@@ -1687,6 +1713,7 @@ async def test_run_agent_timeout_returns_message():
     from src.server import run_agent
 
     with patch("src.server.run_agent_loop", new=AsyncMock(side_effect=asyncio.TimeoutError)), \
+         patch("src.server.discover_tools", new=AsyncMock(return_value=[])), \
          patch("src.server.get_enabled_tools", return_value=[]):
         result = await run_agent(prompt="hang forever", model="gpt")
 
@@ -1730,8 +1757,8 @@ Open `~/.claude/settings.json` and add the `nuntius` entry under `mcpServers`:
 {
   "mcpServers": {
     "nuntius": {
-      "command": "python",
-      "args": ["-m", "src"],
+      "command": "uv",
+      "args": ["run", "python", "-m", "src"],
       "cwd": "/home/adm1n/claude/nuntius-mcp",
       "env": {
         "NUNTIUS_MODE": "mcp"
