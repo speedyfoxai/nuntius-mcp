@@ -743,7 +743,7 @@ def grep_content(pattern: str, path: str = "**/*") -> str:
                 for i, line in enumerate(Path(fp).read_text(encoding="utf-8").splitlines(), 1):
                     if regex.search(line):
                         results.append(f"{fp}:{i}: {line}")
-            except (IsADirectoryError, PermissionError):
+            except (IsADirectoryError, PermissionError, UnicodeDecodeError):
                 continue
         return "\n".join(results) if results else "No matches"
     except Exception as e:
@@ -1083,7 +1083,12 @@ logger = logging.getLogger(__name__)
 
 
 def _read_mcp_configs() -> dict[str, dict]:
-    """Read MCP server configs from ~/.claude.json and plugin caches."""
+    """Read MCP server configs from ~/.claude.json and plugin caches.
+
+    Note: Claude Code writes runtime MCP state to ~/.claude.json (merging from
+    ~/.claude/settings.json). Changes to settings.json take effect in ~/.claude.json
+    after Claude Code restarts — no extra steps needed during normal operation.
+    """
     configs: dict[str, dict] = {}
 
     # 1. Global + project-level configs from ~/.claude.json
@@ -1131,7 +1136,9 @@ async def discover_tools(extra_exclude: list[str] | None = None) -> list[ToolDef
     If ``config.toml [mcp] include`` is non-empty, only those servers are used.
     """
     cfg = Config.load()
-    excluded: set[str] = {"ollama-mcp"} | set(extra_exclude or []) | set(cfg.mcp.exclude)
+    # "ollama-mcp" excluded to prevent recursion (this server delegates TO Ollama, not from it).
+    # "nuntius" excluded to prevent self-discovery recursion (nuntius discovering itself).
+    excluded: set[str] = {"ollama-mcp", "nuntius"} | set(extra_exclude or []) | set(cfg.mcp.exclude)
     included: set[str] = set(cfg.mcp.include)  # empty = all servers
 
     server_configs = _read_mcp_configs()
@@ -2044,7 +2051,7 @@ git commit -m "feat: UI FastAPI server and config routes"
 {% block title %}Models{% endblock %}
 {% block content %}
 <h1 class="text-xl font-semibold mb-6 text-slate-100">Model Aliases</h1>
-<form method="post" action="/models/save" x-data="{ rows: {{ aliases | length }}, nextIdx: {{ aliases | length + 1 }} }">
+<form method="post" action="/models/save" x-data="{ rows: {{ aliases | length }}, nextIdx: {{ (aliases | length) + 1 }} }">
   <div class="bg-slate-800 border border-slate-700 rounded-lg p-4 mb-4">
     <label class="block text-xs text-slate-400 mb-1">Default Model</label>
     <input class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-slate-100 w-64 text-sm focus:outline-none focus:border-indigo-500"
