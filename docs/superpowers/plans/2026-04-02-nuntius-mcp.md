@@ -2046,7 +2046,7 @@ git commit -m "feat: UI FastAPI server and config routes"
       <h2 class="text-sm font-medium text-slate-300">Aliases</h2>
       <button type="button"
               class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1 rounded transition-colors"
-              @click="rows++; nextIdx++; $refs.tbody.insertAdjacentHTML('beforeend', rowHtml(nextIdx))">
+              @click="rows++; $refs.tbody.insertAdjacentHTML('beforeend', rowHtml(nextIdx++))">
         + Add
       </button>
     </div>
@@ -2231,6 +2231,10 @@ CMD ["python", "-m", "src"]
 ```yaml
 services:
   nuntius-mcp:
+    # NOTE: Claude Code invokes the MCP server as a local subprocess via stdio (see Task 10 settings.json).
+    # This Docker service cannot receive stdio from Claude Code and is NOT used for normal operation.
+    # It is provided for completeness and can be used for manual/integration testing via:
+    #   echo '{"jsonrpc":"2.0","method":"tools/list","id":1}' | docker exec -i nuntius-mcp python -m src
     build: .
     container_name: nuntius-mcp
     env_file: .env
@@ -2239,7 +2243,7 @@ services:
     volumes:
       - ./config:/app/config:ro
       - ./logs:/app/logs:rw
-    network_mode: "host"  # Linux only — gives container access to LAN services (Ollama, Qdrant, SearXNG)
+    network_mode: "host"  # Linux only — gives container access to LAN services (Ollama, SearXNG, etc.)
     restart: unless-stopped
 
   nuntius-ui:
