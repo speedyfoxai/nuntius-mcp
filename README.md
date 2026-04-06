@@ -83,12 +83,14 @@ host = "127.0.0.1"   # set "0.0.0.0" to expose on LAN (no auth implemented)
 port = 7860
 
 [models]
-default = "fast"     # alias used when model="" in run_agent
+default = "gpt"      # alias used when model="" in run_agent
 
 [models.aliases]
-fast  = "llama3.2:latest"
-smart = "qwen2.5-coder:32b"
-big   = "llama3.1:70b"
+gpt  = "gpt-oss:120b"
+glm  = "glm-5:cloud"
+kimi = "kimi-k2.5:cloud"
+max  = "minimax-m2.7:cloud"
+qwen = "qwen3-coder:480b-cloud"
 
 [tools]
 enable_all = false   # set true to enable all tools for every call
