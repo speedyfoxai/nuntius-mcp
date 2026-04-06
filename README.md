@@ -147,7 +147,7 @@ After saving, restart Claude Code. The `run_agent` tool will appear in Claude's 
 | `max_iterations` | `int` | `0` | Agentic loop iteration limit. `0` = use config value |
 | `system_prompt` | `str` | `""` | Optional system prompt override |
 
-**Example — web research task:**
+**Example — web research with a local model:**
 
 ```
 run_agent(
@@ -163,6 +163,19 @@ run_agent(
 run_agent(
   prompt="Find all TODO comments in src/ and write a summary to docs/todos.md",
   enable_all=true
+)
+```
+
+**Example — cloud Claude model via Ollama API proxy:**
+
+Any model name that Ollama (or a compatible API gateway) can serve works, including Claude models when routed through a proxy:
+
+```
+run_agent(
+  prompt="Review this codebase for security issues and write a findings report",
+  model="claude-sonnet-4-5",
+  tools=["searxng", "qdrant"],
+  system_prompt="You are a security-focused code reviewer. Be thorough and cite line numbers."
 )
 ```
 
