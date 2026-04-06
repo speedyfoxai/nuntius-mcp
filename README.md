@@ -166,14 +166,14 @@ run_agent(
 )
 ```
 
-**Example — cloud Claude model via Ollama API proxy:**
+**Example — Ollama cloud model:**
 
-Any model name that Ollama (or a compatible API gateway) can serve works, including Claude models when routed through a proxy:
+Ollama supports cloud-hosted models via the `:cloud` tag. These work identically to local models — just pass the full model name or a configured alias:
 
 ```
 run_agent(
   prompt="Review this codebase for security issues and write a findings report",
-  model="claude-sonnet-4-5",
+  model="kimi-k2.5:cloud",
   tools=["searxng", "qdrant"],
   system_prompt="You are a security-focused code reviewer. Be thorough and cite line numbers."
 )
