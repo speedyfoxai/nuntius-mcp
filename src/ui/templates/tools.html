@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Tools{% endblock %}
+{% block content %}
+<h1 class="text-xl font-semibold mb-6 text-slate-100">Tool Defaults</h1>
+<form method="post" action="/tools/save">
+  <div class="bg-slate-800 border border-slate-700 rounded-lg p-4 mb-4">
+    <label class="flex items-center gap-3 cursor-pointer">
+      <input type="checkbox" name="enable_all" class="w-4 h-4 accent-indigo-500"
+             {% if enable_all %}checked{% endif %} />
+      <span class="text-sm font-medium text-slate-200">Enable all tools by default</span>
+    </label>
+    <p class="text-xs text-slate-600 mt-1 ml-7">All tools enabled for every agent call unless restricted per-call.</p>
+  </div>
+
+  <div class="bg-slate-800 border border-slate-700 rounded-lg p-4 mb-4">
+    <h2 class="text-sm font-medium text-slate-300 mb-3">Allowed tools <span class="text-slate-600 font-normal">(when enable_all is off)</span></h2>
+    <div class="grid grid-cols-2 gap-1">
+      {% for tool in all_tools %}
+      <label class="flex items-center gap-2 cursor-pointer px-3 py-2 rounded hover:bg-slate-700 transition-colors">
+        <input type="checkbox" name="allowed" value="{{ tool }}" class="w-3.5 h-3.5 accent-indigo-500"
+               {% if tool in allowed %}checked{% endif %} />
+        <span class="font-mono text-sm text-slate-300">{{ tool }}</span>
+        {% if tool == "bash" %}
+        <span class="text-xs text-yellow-500 ml-auto">⚠ shell</span>
+        {% endif %}
+      </label>
+      {% endfor %}
+    </div>
+  </div>
+
+  <button type="submit" class="bg-indigo-600 hover:bg-indigo-500 text-white text-sm px-4 py-2 rounded transition-colors">Save</button>
+</form>
+{% endblock %}

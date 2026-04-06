@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Models{% endblock %}
+{% block content %}
+<h1 class="text-xl font-semibold mb-6 text-slate-100">Model Aliases</h1>
+<form method="post" action="/models/save" x-data="{ rows: {{ aliases | length }}, nextIdx: {{ (aliases | length) + 1 }} }">
+  <div class="bg-slate-800 border border-slate-700 rounded-lg p-4 mb-4">
+    <label class="block text-xs text-slate-400 mb-1">Default Model</label>
+    <input class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-slate-100 w-64 text-sm focus:outline-none focus:border-indigo-500"
+           type="text" name="default" value="{{ default }}" />
+    <p class="text-xs text-slate-600 mt-1">Used when no model is specified in run_agent.</p>
+  </div>
+
+  <div class="bg-slate-800 border border-slate-700 rounded-lg p-4 mb-4">
+    <div class="flex items-center justify-between mb-3">
+      <h2 class="text-sm font-medium text-slate-300">Aliases</h2>
+      <button type="button"
+              class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1 rounded transition-colors"
+              @click="rows++; $refs.tbody.insertAdjacentHTML('beforeend', rowHtml(nextIdx++))">
+        + Add
+      </button>
+    </div>
+    <div x-ref="tbody" class="space-y-2" id="alias-rows">
+      {% for name, value in aliases.items() %}
+      <div class="flex gap-2 items-center">
+        <input class="bg-slate-900 border border-slate-600 rounded px-2 py-1.5 text-slate-100 font-mono text-sm flex-1 focus:outline-none focus:border-indigo-500"
+               type="text" name="alias_name_{{ loop.index }}" value="{{ name }}" placeholder="alias" />
+        <span class="text-slate-600 text-xs">→</span>
+        <input class="bg-slate-900 border border-slate-600 rounded px-2 py-1.5 text-slate-100 font-mono text-sm flex-1 focus:outline-none focus:border-indigo-500"
+               type="text" name="alias_value_{{ loop.index }}" value="{{ value }}" placeholder="model:tag" />
+        <button type="button" class="text-slate-500 hover:text-red-400 text-sm px-2" onclick="this.closest('div').remove()">✕</button>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+
+  <button type="submit" class="bg-indigo-600 hover:bg-indigo-500 text-white text-sm px-4 py-2 rounded transition-colors">Save</button>
+</form>
+
+<script>
+function rowHtml(idx) {
+  return `<div class="flex gap-2 items-center">
+    <input class="bg-slate-900 border border-slate-600 rounded px-2 py-1.5 text-slate-100 font-mono text-sm flex-1 focus:outline-none focus:border-indigo-500"
+           type="text" name="alias_name_${idx}" placeholder="alias" />
+    <span class="text-slate-600 text-xs">→</span>
+    <input class="bg-slate-900 border border-slate-600 rounded px-2 py-1.5 text-slate-100 font-mono text-sm flex-1 focus:outline-none focus:border-indigo-500"
+           type="text" name="alias_value_${idx}" placeholder="model:tag" />
+    <button type="button" class="text-slate-500 hover:text-red-400 text-sm px-2" onclick="this.closest('div').remove()">✕</button>
+  </div>`;
+}
+</script>
+{% endblock %}

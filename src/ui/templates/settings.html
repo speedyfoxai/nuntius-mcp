@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<h1 class="text-xl font-semibold mb-6 text-slate-100">Settings</h1>
+<form method="post" action="/settings/save" class="space-y-4">
+  <div class="bg-slate-800 border border-slate-700 rounded-lg p-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+    <div>
+      <label class="block text-xs text-slate-400 mb-1">Ollama Base URL</label>
+      <input class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-slate-100 text-sm w-full focus:outline-none focus:border-indigo-500"
+             type="text" name="ollama_url" value="{{ cfg.ollama.base_url }}" />
+    </div>
+    <div>
+      <label class="block text-xs text-slate-400 mb-1">SearXNG Base URL</label>
+      <input class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-slate-100 text-sm w-full focus:outline-none focus:border-indigo-500"
+             type="text" name="searxng_url" value="{{ cfg.searxng.base_url }}" />
+    </div>
+    <div>
+      <label class="block text-xs text-slate-400 mb-1">Max Iterations</label>
+      <input class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-slate-100 text-sm w-32 focus:outline-none focus:border-indigo-500"
+             type="number" name="max_iterations" value="{{ cfg.server.max_iterations }}" min="1" max="100" />
+    </div>
+    <div>
+      <label class="block text-xs text-slate-400 mb-1">Log Level</label>
+      <select class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-slate-100 text-sm w-32 focus:outline-none focus:border-indigo-500"
+              name="log_level">
+        {% for level in ["debug", "info", "warning", "error"] %}
+        <option value="{{ level }}" {% if level == cfg.server.log_level %}selected{% endif %}>{{ level }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label class="block text-xs text-slate-400 mb-1">UI Port</label>
+      <input class="bg-slate-900 border border-slate-600 rounded px-3 py-2 text-slate-100 text-sm w-32 focus:outline-none focus:border-indigo-500"
+             type="number" name="ui_port" value="{{ cfg.ui.port }}" min="1024" max="65535" />
+    </div>
+  </div>
+  <button type="submit" class="bg-indigo-600 hover:bg-indigo-500 text-white text-sm px-4 py-2 rounded transition-colors">Save</button>
+</form>
+{% endblock %}

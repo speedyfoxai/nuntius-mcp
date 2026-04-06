@@ -1,0 +1,29 @@
+services:
+  nuntius-mcp:
+    # NOTE: Claude Code invokes the MCP server as a local subprocess via stdio (see Task 10 settings.json).
+    # This Docker service cannot receive stdio from Claude Code and is NOT used for normal operation.
+    # It is provided for completeness and can be used for manual/integration testing via:
+    #   echo '{"jsonrpc":"2.0","method":"tools/list","id":1}' | docker exec -i nuntius-mcp python -m src
+    build: .
+    container_name: nuntius-mcp
+    env_file: .env
+    environment:
+      - NUNTIUS_MODE=mcp
+    volumes:
+      - ./config:/app/config:ro
+      - ./logs:/app/logs:rw
+    network_mode: "host"  # Linux only — gives container access to LAN services (Ollama, SearXNG, etc.)
+    restart: unless-stopped
+
+  nuntius-ui:
+    build: .
+    container_name: nuntius-ui
+    env_file: .env
+    environment:
+      - NUNTIUS_MODE=ui
+    volumes:
+      - ./config:/app/config:rw
+      - ./logs:/app/logs:rw
+    network_mode: "host"  # Linux only — does not work on Docker Desktop (Mac/Windows)
+    restart: unless-stopped
+    profiles: ["ui"]

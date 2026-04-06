@@ -54,7 +54,7 @@ Claude Code → MCP tool call → src/server.py (run_agent)
 1. `~/.claude.json` → `mcpServers` (global) and `projects[cwd].mcpServers` (project-level)
 2. `~/.claude/plugins/cache/*/.mcp.json` (plugin-installed servers)
 
-For each server it opens a `ClientSession` via `stdio_client(StdioServerParameters(...))`, calls `list_tools()`, and registers them as `server__tool_name` (e.g. `playwright__browser_screenshot`). Tool calls are forwarded to the appropriate server's `call_tool()`. Connections are lazy (on first use) and cached with an idle timeout.
+For each server it opens a `ClientSession` via `stdio_client(StdioServerParameters(...))`, calls `list_tools()`, and registers them as `server__tool_name` (e.g. `playwright__browser_screenshot`). Tool calls are forwarded to the appropriate server's `call_tool()`. Each call opens a fresh MCP subprocess (no connection caching yet — simple and safe for short-lived agent runs).
 
 `ollama-mcp` is auto-excluded to prevent recursion. Additional servers can be excluded via `config.toml`.
 
@@ -66,13 +66,9 @@ For each server it opens a `ClientSession` via `stdio_client(StdioServerParamete
 
 **Run logging** — every completed agent run is appended as a JSON line to `logs/runs.jsonl`. Paths are anchored to `Path(__file__).parent.parent` (project root), not cwd.
 
-## Infrastructure (LAN only)
+## Infrastructure
 
-| Service | Address |
-|---------|---------|
-| Ollama | `http://10.0.0.10:11434` |
-| Qdrant | `http://10.0.0.22:6333` |
-| SearXNG | `http://10.0.0.8:8888` |
+Uses Ollama, Qdrant, and SearXNG from the LAN. See root `CLAUDE.md` for addresses. Integration tests run on deb9.
 
 ## Known Gotchas
 
@@ -104,7 +100,7 @@ For each server it opens a `ClientSession` via `stdio_client(StdioServerParamete
 - MCP proxy tests mock `ClientSession` and `stdio_client` entirely — no live MCP servers needed.
 - Agent loop tests mock `ollama.AsyncClient` entirely — no live Ollama needed.
 - Test `tool_call.function.arguments` as both a dict and a JSON string — the SDK may return either.
-- Integration tests (live Ollama/Qdrant/SearXNG/MCP servers) are manual, run on deb9 (`10.0.0.48`).
+- Integration tests (live Ollama/Qdrant/SearXNG/MCP servers) are manual, run on deb9.
 
 ## Docs
 
