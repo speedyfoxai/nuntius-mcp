@@ -41,14 +41,24 @@ def _read_mcp_configs() -> dict[str, dict]:
         except (json.JSONDecodeError, KeyError, OSError) as e:
             logger.warning("Failed to read ~/.claude.json: %s", e)
 
-    # 2. Plugin-installed servers from ~/.claude/plugins/cache/*/.mcp.json
+    # 2. Plugin-installed servers from ~/.claude/plugins/cache/**/.mcp.json
     plugin_cache = Path.home() / ".claude" / "plugins" / "cache"
     if plugin_cache.exists():
-        for mcp_json in plugin_cache.glob("*/.mcp.json"):
+        for mcp_json in plugin_cache.glob("**/.mcp.json"):
             try:
                 data = json.loads(mcp_json.read_text())
-                for name, cfg in data.get("mcpServers", {}).items():
-                    configs.setdefault(name, cfg)  # explicit configs take precedence
+                plugin_root = str(mcp_json.parent)
+
+                # Two formats: { "mcpServers": {...} } or flat { "name": {...} }
+                server_entries = data.get("mcpServers") or {
+                    k: v for k, v in data.items() if isinstance(v, dict)
+                }
+                for name, cfg in server_entries.items():
+                    # Resolve ${CLAUDE_PLUGIN_ROOT} in command/args
+                    resolved = json.loads(
+                        json.dumps(cfg).replace("${CLAUDE_PLUGIN_ROOT}", plugin_root)
+                    )
+                    configs.setdefault(name, resolved)  # explicit configs take precedence
             except (json.JSONDecodeError, OSError) as e:
                 logger.warning("Failed to read %s: %s", mcp_json, e)
 
@@ -68,8 +78,8 @@ async def discover_tools(extra_exclude: list[str] | None = None) -> list[ToolDef
     """
     cfg = Config.load()
     # "ollama-mcp" excluded to prevent recursion (this server delegates TO Ollama, not from it).
-    # "nuntius" excluded to prevent self-discovery recursion (nuntius discovering itself).
-    excluded: set[str] = {"ollama-mcp", "nuntius"} | set(extra_exclude or []) | set(cfg.mcp.exclude)
+    # "nuntius-mcp" excluded to prevent self-discovery recursion (nuntius discovering itself).
+    excluded: set[str] = {"ollama-mcp", "nuntius-mcp"} | set(extra_exclude or []) | set(cfg.mcp.exclude)
     included: set[str] = set(cfg.mcp.include)  # empty = all servers
 
     server_configs = _read_mcp_configs()
